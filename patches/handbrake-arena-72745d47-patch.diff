@@ -1,0 +1,687 @@
+diff --git a/.github/workflows/windows-x64-zip.yml b/.github/workflows/windows-x64-zip.yml
+new file mode 100644
+index 0000000..1f6fc2d
+--- /dev/null
++++ b/.github/workflows/windows-x64-zip.yml
+@@ -0,0 +1,111 @@
++name: Windows x64 ZIP
++
++on:
++  push:
++  pull_request:
++  workflow_dispatch:
++
++permissions:
++  contents: read
++
++concurrency:
++  group: ${{ github.workflow }}-${{ github.ref }}
++  cancel-in-progress: true
++
++jobs:
++  build_libhb:
++    name: Build LibHB x64
++    runs-on: ubuntu-24.04
++    steps:
++      - uses: actions/checkout@v7
++
++      - name: Cargo-C Toolchain Cache
++        id: cargo-c-toolchain
++        uses: actions/cache@v6
++        with:
++          path: |
++            ~/.cargo/bin/cargo-capi
++            ~/.cargo/bin/cargo-cbuild
++            ~/.cargo/bin/cargo-cinstall
++          key: ${{ runner.os }}-${{ runner.arch }}-windows-x64-cargo-c-toolchain
++
++      - name: Install build dependencies
++        run: |
++          sudo apt-get update
++          sudo apt-get install automake autoconf build-essential libtool libtool-bin make meson nasm patch tar yasm zlib1g-dev ninja-build gzip pax libssl-dev
++          rustup target add x86_64-pc-windows-gnu
++
++      - name: Install MinGW toolchain
++        run: |
++          wget https://github.com/HandBrake/HandBrake-toolchains/releases/download/1.0/mingw-w64-toolchain-12.0.0-ucrt-linux-x86_64.tar.gz
++          echo "43abbe33e79d273da2cd102fe45e196b56b5bc92  mingw-w64-toolchain-12.0.0-ucrt-linux-x86_64.tar.gz" | sha1sum --check --strict
++          mkdir toolchains
++          tar -xzf mingw-w64-toolchain-12.0.0-ucrt-linux-x86_64.tar.gz -C toolchains
++
++      - name: Install Cargo-C
++        if: steps.cargo-c-toolchain.outputs.cache-hit != 'true'
++        run: cargo install cargo-c
++
++      - name: Build CLI and LibHB
++        run: |
++          export PATH="$GITHUB_WORKSPACE/toolchains/mingw-w64-toolchain-12.0.0-ucrt-linux-x86_64/mingw-w64-x86_64/bin:$PATH"
++          export PATH="/usr/bin:$PATH"
++          ./configure --cross=x86_64-w64-mingw32 --enable-qsv --enable-vce --enable-nvenc --enable-nvdec --launch-jobs=0 --launch
++          cd build
++          make pkg.create.zip
++
++      - name: Upload LibHB for the GUI build
++        uses: actions/upload-artifact@v7
++        with:
++          name: LibHandBrake-x64
++          path: ./build/libhb/hb.dll
++          if-no-files-found: error
++
++  build_gui:
++    name: Build Windows x64 GUI and ZIP
++    runs-on: windows-2022
++    needs: build_libhb
++    steps:
++      - uses: actions/checkout@v7
++
++      - name: Download LibHB
++        uses: actions/download-artifact@v8
++        with:
++          name: LibHandBrake-x64
++          path: win/CS/HandBrakeWPF/bin/publish
++
++      - name: Setup .NET 10
++        uses: actions/setup-dotnet@v6
++        with:
++          dotnet-version: 10.0.x
++
++      - name: Add NSIS to PATH
++        shell: pwsh
++        run: Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files (x86)\NSIS"
++
++      - name: Build Windows GUI
++        shell: pwsh
++        run: dotnet msbuild win\cs\build.xml /t:x64
++
++      - name: Create ZIP package
++        shell: cmd
++        run: |
++          git rev-parse --short HEAD > gitHash.txt
++          set /p gitHash=<gitHash.txt
++          set FILENAME=HandBrake-%gitHash%-x64-Win_GUI.exe
++          set FILENAMEZIP=HandBrake-%gitHash%-x64-Win_GUI.zip
++          cd win/CS/HandBrakeWPF/bin/publish/
++          move HandBrake-*-Win_GUI.exe %FILENAME%
++          cd ..
++          rmdir /q /s Debug
++          move publish HandBrake
++          7z a %FILENAMEZIP% * -x!Release\ -x!HandBrake\%FILENAME% -x!HandBrake\*.nsi -x!HandBrake\*.config -x!*HandBrake\*.xml -x!*HandBrake\*.pdb -x!*HandBrake\*.bmp -x!HandBrake\*.zip -x!HandBrake\*.bz2 -x!HandBrake\*.msi -mx9
++
++      - name: Upload Windows x64 ZIP
++        uses: actions/upload-artifact@v7
++        with:
++          name: HandBrake-x64-Win_GUI-ZIP
++          path: win/CS/HandBrakeWPF/bin/HandBrake-*-x64-Win_GUI.zip
++          archive: false
++          if-no-files-found: error
++          retention-days: 14
+diff --git a/patches/handbrake-arena-72745d47-patch.diff b/patches/handbrake-arena-72745d47-patch.diff
+new file mode 100644
+index 0000000..e69de29
+diff --git a/win/CS/HandBrakeWPF/Behaviours/TimeMaskBehavior.cs b/win/CS/HandBrakeWPF/Behaviours/TimeMaskBehavior.cs
+new file mode 100644
+index 0000000..0b40c1d
+--- /dev/null
++++ b/win/CS/HandBrakeWPF/Behaviours/TimeMaskBehavior.cs
+@@ -0,0 +1,239 @@
++// --------------------------------------------------------------------------------------------------------------------
++// <copyright file="TimeMaskBehavior.cs" company="HandBrake Project (https://handbrake.fr)">
++//   This file is part of the HandBrake source code - It may be used under the terms of the GNU General Public License.
++// </copyright>
++// <summary>
++//   Provides fixed-width HH:MM:SS editing for a TextBox.
++// </summary>
++// --------------------------------------------------------------------------------------------------------------------
++
++namespace HandBrakeWPF.Behaviours
++{
++    using System;
++    using System.Linq;
++    using System.Windows;
++    using System.Windows.Controls;
++    using System.Windows.Input;
++
++    using Microsoft.Xaml.Behaviors;
++
++    /// <summary>
++    /// Edits a six-digit time value without allowing the mask separators to be changed.
++    /// </summary>
++    public class TimeMaskBehavior : Behavior<TextBox>
++    {
++        public static readonly DependencyProperty IsEnabledProperty = DependencyProperty.Register(
++            nameof(IsEnabled),
++            typeof(bool),
++            typeof(TimeMaskBehavior),
++            new PropertyMetadata(false, OnIsEnabledChanged));
++
++        private static readonly int[] DigitCaretPositions = { 0, 1, 3, 4, 6, 7 };
++
++        private readonly char[] digits = { '0', '0', '0', '0', '0', '0' };
++
++        private bool updatingText;
++
++        public bool IsEnabled
++        {
++            get => (bool)this.GetValue(IsEnabledProperty);
++            set => this.SetValue(IsEnabledProperty, value);
++        }
++
++        protected override void OnAttached()
++        {
++            base.OnAttached();
++
++            this.AssociatedObject.PreviewTextInput += this.OnPreviewTextInput;
++            this.AssociatedObject.PreviewKeyDown += this.OnPreviewKeyDown;
++            this.AssociatedObject.TextChanged += this.OnTextChanged;
++            DataObject.AddPastingHandler(this.AssociatedObject, this.OnPaste);
++
++            this.ReadDigitsFromText();
++        }
++
++        protected override void OnDetaching()
++        {
++            DataObject.RemovePastingHandler(this.AssociatedObject, this.OnPaste);
++            this.AssociatedObject.PreviewTextInput -= this.OnPreviewTextInput;
++            this.AssociatedObject.PreviewKeyDown -= this.OnPreviewKeyDown;
++            this.AssociatedObject.TextChanged -= this.OnTextChanged;
++
++            base.OnDetaching();
++        }
++
++        private static void OnIsEnabledChanged(DependencyObject dependencyObject, DependencyPropertyChangedEventArgs eventArgs)
++        {
++            TimeMaskBehavior behavior = (TimeMaskBehavior)dependencyObject;
++            if (behavior.AssociatedObject != null && behavior.IsEnabled)
++            {
++                behavior.ReadDigitsFromText();
++                behavior.WriteDigits(0);
++            }
++        }
++
++        private static int GetDigitIndex(int caretIndex)
++        {
++            if (caretIndex <= 2)
++            {
++                return caretIndex;
++            }
++
++            if (caretIndex <= 5)
++            {
++                return caretIndex - 1;
++            }
++
++            return Math.Min(caretIndex - 2, 6);
++        }
++
++        private void OnPreviewTextInput(object sender, TextCompositionEventArgs e)
++        {
++            if (!this.IsEnabled)
++            {
++                return;
++            }
++
++            e.Handled = true;
++            this.InsertDigits(e.Text);
++        }
++
++        private void OnPreviewKeyDown(object sender, KeyEventArgs e)
++        {
++            if (!this.IsEnabled || (e.Key != Key.Back && e.Key != Key.Delete))
++            {
++                return;
++            }
++
++            e.Handled = true;
++
++            if (this.AssociatedObject.SelectionLength > 0)
++            {
++                this.ClearSelection();
++                return;
++            }
++
++            int digitIndex = GetDigitIndex(this.AssociatedObject.CaretIndex);
++            if (e.Key == Key.Back)
++            {
++                digitIndex--;
++            }
++
++            if (digitIndex >= 0 && digitIndex < this.digits.Length)
++            {
++                this.digits[digitIndex] = '0';
++                this.WriteDigits(digitIndex);
++            }
++        }
++
++        private void OnPaste(object sender, DataObjectPastingEventArgs e)
++        {
++            if (!this.IsEnabled)
++            {
++                return;
++            }
++
++            if (e.DataObject.GetDataPresent(DataFormats.Text))
++            {
++                string text = e.DataObject.GetData(DataFormats.Text) as string;
++                e.CancelCommand();
++                this.InsertDigits(text);
++            }
++            else
++            {
++                e.CancelCommand();
++            }
++        }
++
++        private void OnTextChanged(object sender, TextChangedEventArgs e)
++        {
++            if (this.IsEnabled && !this.updatingText)
++            {
++                this.ReadDigitsFromText();
++            }
++        }
++
++        private void InsertDigits(string text)
++        {
++            if (string.IsNullOrEmpty(text) || text.Any(character => character < '0' || character > '9'))
++            {
++                return;
++            }
++
++            int digitIndex = GetDigitIndex(this.AssociatedObject.SelectionStart);
++            if (this.AssociatedObject.SelectionLength == this.AssociatedObject.Text.Length)
++            {
++                Array.Clear(this.digits, 0, this.digits.Length);
++                digitIndex = 0;
++            }
++
++            foreach (char digit in text)
++            {
++                if (digitIndex >= this.digits.Length || !this.IsDigitValid(digitIndex, digit))
++                {
++                    break;
++                }
++
++                this.digits[digitIndex] = digit;
++                digitIndex++;
++            }
++
++            this.WriteDigits(Math.Min(digitIndex, this.digits.Length));
++        }
++
++        private bool IsDigitValid(int digitIndex, char digit)
++        {
++            // The tens digits of minutes and seconds cannot exceed 5.
++            return (digitIndex != 2 && digitIndex != 4) || digit <= '5';
++        }
++
++        private void ClearSelection()
++        {
++            int start = GetDigitIndex(this.AssociatedObject.SelectionStart);
++            int end = GetDigitIndex(this.AssociatedObject.SelectionStart + this.AssociatedObject.SelectionLength);
++            for (int index = start; index < end && index < this.digits.Length; index++)
++            {
++                this.digits[index] = '0';
++            }
++
++            this.WriteDigits(start);
++        }
++
++        private void ReadDigitsFromText()
++        {
++            string text = this.AssociatedObject.Text;
++            if (text.Length != 8 || text[2] != ':' || text[5] != ':')
++            {
++                return;
++            }
++
++            string newDigits = text.Remove(5, 1).Remove(2, 1);
++            if (newDigits.All(character => character >= '0' && character <= '9'))
++            {
++                for (int index = 0; index < this.digits.Length; index++)
++                {
++                    this.digits[index] = newDigits[index];
++                }
++            }
++        }
++
++        private void WriteDigits(int digitIndex)
++        {
++            this.updatingText = true;
++            this.AssociatedObject.Text = string.Format(
++                "{0}{1}:{2}{3}:{4}{5}",
++                this.digits[0],
++                this.digits[1],
++                this.digits[2],
++                this.digits[3],
++                this.digits[4],
++                this.digits[5]);
++            this.updatingText = false;
++
++            int caretIndex = digitIndex >= this.digits.Length
++                                 ? 8
++                                 : DigitCaretPositions[Math.Max(0, digitIndex)];
++            this.AssociatedObject.Select(caretIndex, 0);
++        }
++    }
++}
+diff --git a/win/CS/HandBrakeWPF/Controls/TimeSpanBox.xaml b/win/CS/HandBrakeWPF/Controls/TimeSpanBox.xaml
+index 4c35bf2..bf41f98 100644
+--- a/win/CS/HandBrakeWPF/Controls/TimeSpanBox.xaml
++++ b/win/CS/HandBrakeWPF/Controls/TimeSpanBox.xaml
+@@ -1,6 +1,9 @@
+ ﻿<UserControl x:Class="HandBrakeWPF.Controls.TimeSpanBox"
++    x:Name="timeSpanBox"
+ 	xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ 	xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
++    xmlns:i="http://schemas.microsoft.com/xaml/behaviors"
++    xmlns:behaviours="clr-namespace:HandBrakeWPF.Behaviours"
+ 	Loaded="UserControl_Loaded">
+     <UserControl.Resources>
+         <Style x:Key="Arrow" TargetType="Polygon">
+@@ -141,7 +144,11 @@
+ 			PreviewMouseDown="NumberBoxPreviewMouseDown"
+ 			PreviewMouseUp="NumberBoxPreviewMouseUp"
+ 			TextChanged="NumberBoxTextChanged"
+-			VerticalContentAlignment="Center"/>
++			VerticalContentAlignment="Center">
++            <i:Interaction.Behaviors>
++                <behaviours:TimeMaskBehavior IsEnabled="{Binding ShowTimeSpan, ElementName=timeSpanBox}" />
++            </i:Interaction.Behaviors>
++        </TextBox>
+         <Grid
+ 			Name="upButton"
+ 			Grid.Column="1"
+diff --git a/win/CS/HandBrakeWPF/Controls/TimeSpanBox.xaml.cs b/win/CS/HandBrakeWPF/Controls/TimeSpanBox.xaml.cs
+index f96fc0e..1e1fce2 100644
+--- a/win/CS/HandBrakeWPF/Controls/TimeSpanBox.xaml.cs
++++ b/win/CS/HandBrakeWPF/Controls/TimeSpanBox.xaml.cs
+@@ -530,8 +530,8 @@ namespace HandBrakeWPF.Controls
+         /// </param>
+         private void NumberBoxPreviewMouseUp(object sender, MouseButtonEventArgs e)
+         {
+-            // If this mouse up is soon enough after an initial click on the box, select all.
+-            if (this.SelectAllOnClick && DateTime.Now - this.lastFocusMouseDown < SelectAllThreshold)
++            // Keep the caret at the clicked position in time mode; select all only for numeric input.
++            if (this.SelectAllOnClick && !this.ShowTimeSpan && DateTime.Now - this.lastFocusMouseDown < SelectAllThreshold)
+             {
+                 this.Dispatcher.BeginInvoke(new Action(() => this.numberBox.SelectAll()));
+             }
+@@ -669,16 +669,13 @@ namespace HandBrakeWPF.Controls
+             } 
+             else if (TimeSpan.TryParse(this.numberBox.Text, out newTimespanNumber))
+             {
+-                if (newTimespanNumber != TimeSpan.Zero)
++                int seconds = (int)Math.Round(newTimespanNumber.TotalSeconds, 0);
++                if (this.NumberIsValid(seconds) && seconds != this.Number)
+                 {
+-                    int seconds = (int)Math.Round(newTimespanNumber.TotalSeconds, 0);
+-                    if (seconds != this.Number)
+-                    {
+-                        // While updating the binding we don't need to react to the change.
+-                        this.suppressRefresh = true;
+-                        this.Number = seconds;
+-                        this.suppressRefresh = false;
+-                    }
++                    // While updating the binding we don't need to react to the change.
++                    this.suppressRefresh = true;
++                    this.Number = seconds;
++                    this.suppressRefresh = false;
+                 }
+             }
+         }
+diff --git a/win/CS/HandBrakeWPF/Helpers/QueueFilenameHelper.cs b/win/CS/HandBrakeWPF/Helpers/QueueFilenameHelper.cs
+new file mode 100644
+index 0000000..e05ede5
+--- /dev/null
++++ b/win/CS/HandBrakeWPF/Helpers/QueueFilenameHelper.cs
+@@ -0,0 +1,74 @@
++// --------------------------------------------------------------------------------------------------------------------
++// <copyright file="QueueFilenameHelper.cs" company="HandBrake Project (https://handbrake.fr)">
++//   This file is part of the HandBrake source code - It may be used under the terms of the GNU General Public License.
++// </copyright>
++// <summary>
++//   Generates unique destination paths for queue tasks.
++// </summary>
++// --------------------------------------------------------------------------------------------------------------------
++
++namespace HandBrakeWPF.Helpers
++{
++    using System;
++    using System.Globalization;
++    using System.IO;
++    using System.Text.RegularExpressions;
++
++    public static class QueueFilenameHelper
++    {
++        private static readonly Regex NumericSuffix = new Regex(
++            @"^(?<name>.*)_(?<number>\d+)$",
++            RegexOptions.Compiled | RegexOptions.CultureInvariant);
++
++        /// <summary>
++        /// Returns the original path when it is unique, otherwise appends or increments a numeric suffix.
++        /// </summary>
++        public static string GetUniquePath(string path, Func<string, bool> isPathUnique)
++        {
++            if (string.IsNullOrEmpty(path))
++            {
++                throw new ArgumentException("A destination path is required.", nameof(path));
++            }
++
++            if (isPathUnique == null)
++            {
++                throw new ArgumentNullException(nameof(isPathUnique));
++            }
++
++            if (isPathUnique(path))
++            {
++                return path;
++            }
++
++            string directory = Path.GetDirectoryName(path) ?? string.Empty;
++            string extension = Path.GetExtension(path);
++            string filename = Path.GetFileNameWithoutExtension(path);
++            string baseFilename = filename;
++            int index = 0;
++
++            Match suffix = NumericSuffix.Match(filename);
++            if (suffix.Success)
++            {
++                baseFilename = suffix.Groups["name"].Value;
++                int.TryParse(
++                    suffix.Groups["number"].Value,
++                    NumberStyles.None,
++                    CultureInfo.InvariantCulture,
++                    out index);
++            }
++
++            string newPath;
++            do
++            {
++                index = index == int.MaxValue ? 0 : index + 1;
++
++                newPath = Path.Combine(
++                    directory,
++                    string.Format(CultureInfo.InvariantCulture, "{0}_{1}{2}", baseFilename, index, extension));
++            }
++            while (!isPathUnique(newPath));
++
++            return newPath;
++        }
++    }
++}
+diff --git a/win/CS/HandBrakeWPF/Properties/Resources.Designer.cs b/win/CS/HandBrakeWPF/Properties/Resources.Designer.cs
+index 771f3be..675cb9e 100644
+--- a/win/CS/HandBrakeWPF/Properties/Resources.Designer.cs
++++ b/win/CS/HandBrakeWPF/Properties/Resources.Designer.cs
+@@ -4017,6 +4017,15 @@ namespace HandBrakeWPF.Properties {
+             }
+         }
+         
++        /// <summary>
++        ///   Looks up a localized string similar to Auto-increment filenames when adding to queue.
++        /// </summary>
++        public static string Options_AutoIncrementQueueFilenames {
++            get {
++                return ResourceManager.GetString("Options_AutoIncrementQueueFilenames", resourceCulture);
++            }
++        }
++
+         /// <summary>
+         ///   Looks up a localized string similar to Before Updating.
+         /// </summary>
+diff --git a/win/CS/HandBrakeWPF/Properties/Resources.resx b/win/CS/HandBrakeWPF/Properties/Resources.resx
+index fb2e49c..172941a 100644
+--- a/win/CS/HandBrakeWPF/Properties/Resources.resx
++++ b/win/CS/HandBrakeWPF/Properties/Resources.resx
+@@ -1154,6 +1154,9 @@ Hint: File overwrite behaviour can be controlled in preferences. </value>
+   <data name="Options_AutoNameOutput" xml:space="preserve">
+     <value>Automatically name output files</value>
+   </data>
++  <data name="Options_AutoIncrementQueueFilenames" xml:space="preserve">
++    <value>Auto-increment filenames when adding to queue</value>
++  </data>
+   <data name="Options_CheckForUpdates" xml:space="preserve">
+     <value>Check for Updates</value>
+   </data>
+diff --git a/win/CS/HandBrakeWPF/Services/UserSettingService.cs b/win/CS/HandBrakeWPF/Services/UserSettingService.cs
+index 21a8f68..3212c07 100644
+--- a/win/CS/HandBrakeWPF/Services/UserSettingService.cs
++++ b/win/CS/HandBrakeWPF/Services/UserSettingService.cs
+@@ -295,6 +295,7 @@ namespace HandBrakeWPF.Services
+             
+             // Output Files
+             defaults.Add(UserSettingConstants.AutoNaming, true);
++            defaults.Add(UserSettingConstants.AutoIncrementQueueFilenames, true);
+             defaults.Add(UserSettingConstants.AutoNamePath, string.Empty);
+             defaults.Add(UserSettingConstants.AutoNameFormat, "{source}");
+             defaults.Add(UserSettingConstants.AutonameFilePrePostString, "output_");
+@@ -350,7 +351,7 @@ namespace HandBrakeWPF.Services
+ 
+             defaults.Add(UserSettingConstants.ExcludedExtensions, new List<string> { "png", "jpg", "srt", "ass", "ssa", "txt" });
+             defaults.Add(UserSettingConstants.RecursiveFolderScan, false);
+-            defaults.Add(UserSettingConstants.DefaultRangeMode, DefaultRangeMode.Chapters);
++            defaults.Add(UserSettingConstants.DefaultRangeMode, DefaultRangeMode.Seconds);
+             
+             // Preview
+             defaults.Add(UserSettingConstants.LastPreviewDuration, 30);
+diff --git a/win/CS/HandBrakeWPF/UserSettingConstants.cs b/win/CS/HandBrakeWPF/UserSettingConstants.cs
+index 910a50b..1df9935 100644
+--- a/win/CS/HandBrakeWPF/UserSettingConstants.cs
++++ b/win/CS/HandBrakeWPF/UserSettingConstants.cs
+@@ -19,6 +19,7 @@ namespace HandBrakeWPF
+         public const string AutoNameRemoveUnderscore = "AutoNameRemoveUnderscore";
+         public const string AutoNameTitleCase = "AutoNameTitleCase";
+         public const string AutoNaming = "autoNaming";
++        public const string AutoIncrementQueueFilenames = "AutoIncrementQueueFilenames";
+         public const string ClearOldLogs = "clearOldLogs";
+         public const string DaysBetweenUpdateCheck = "daysBetweenUpdateCheck";
+         public const string UseExternalPlayer = "previewUseExternalPlayer";
+diff --git a/win/CS/HandBrakeWPF/ViewModels/MainViewModel.cs b/win/CS/HandBrakeWPF/ViewModels/MainViewModel.cs
+index aa7aa93..5063f9a 100644
+--- a/win/CS/HandBrakeWPF/ViewModels/MainViewModel.cs
++++ b/win/CS/HandBrakeWPF/ViewModels/MainViewModel.cs
+@@ -519,19 +519,8 @@ namespace HandBrakeWPF.ViewModels
+                                                 ? this.selectedTitle.Chapters.Last().ChapterNumber
+                                                 : 1;
+ 
+-                    DefaultRangeMode defaultRangeMode = this.userSettingService.GetUserSetting<DefaultRangeMode>(UserSettingConstants.DefaultRangeMode);
+-                    switch (defaultRangeMode)
+-                    {
+-                        case DefaultRangeMode.Chapters:
+-                            this.SelectedPointToPoint = PointToPointMode.Chapters;
+-                            break;
+-                        case DefaultRangeMode.Frames:
+-                            this.SelectedPointToPoint = PointToPointMode.Frames;
+-                            break;
+-                        case DefaultRangeMode.Seconds:
+-                            this.SelectedPointToPoint = PointToPointMode.Seconds;
+-                            break;
+-                    }
++                    // Always start with time-based range selection when a new title is loaded.
++                    this.SelectedPointToPoint = PointToPointMode.Seconds;
+ 
+                     this.SelectedAngle = 1;
+ 
+@@ -1074,6 +1063,11 @@ namespace HandBrakeWPF.ViewModels
+                 return new AddQueueError(Resources.Main_MatchingFileOverwriteWarning, Resources.Error, MessageBoxButton.OK, MessageBoxImage.Error);
+             }
+ 
++            if (this.userSettingService.GetUserSetting<bool>(UserSettingConstants.AutoIncrementQueueFilenames))
++            {
++                this.Destination = QueueFilenameHelper.GetUniquePath(this.Destination, this.IsPathUnique);
++            }
++
+             if (File.Exists(this.CurrentTask.Destination))
+             {
+                 FileOverwriteBehaviour behaviour = (FileOverwriteBehaviour)this.userSettingService.GetUserSetting<int>(UserSettingConstants.FileOverwriteBehaviour);
+@@ -2057,6 +2051,13 @@ namespace HandBrakeWPF.ViewModels
+             optionsViewModel.UpdateSettings();
+         }
+ 
++        private bool IsPathUnique(string path)
++        {
++            return !File.Exists(path)
++                   && !this.queueProcessor.Queue.Any(
++                       task => string.Equals(task.Task?.Destination, path, StringComparison.OrdinalIgnoreCase));
++        }
++
+         public void ReGenerateAutoName()
+         {
+             if (this.ScannedSource != null)
+diff --git a/win/CS/HandBrakeWPF/ViewModels/OptionsViewModel.cs b/win/CS/HandBrakeWPF/ViewModels/OptionsViewModel.cs
+index cf0d15d..5a347f7 100644
+--- a/win/CS/HandBrakeWPF/ViewModels/OptionsViewModel.cs
++++ b/win/CS/HandBrakeWPF/ViewModels/OptionsViewModel.cs
+@@ -53,6 +53,7 @@ namespace HandBrakeWPF.ViewModels
+         private string arguments;
+         private string autoNameDefaultPath;
+         private bool automaticallyNameFiles;
++        private bool autoIncrementQueueFilenames;
+         private string autonameFormat;
+         private bool changeToTitleCase;
+         private bool checkForUpdates;
+@@ -547,6 +548,17 @@ namespace HandBrakeWPF.ViewModels
+             }
+         }
+ 
++        public bool AutoIncrementQueueFilenames
++        {
++            get => this.autoIncrementQueueFilenames;
++
++            set
++            {
++                this.autoIncrementQueueFilenames = value;
++                this.NotifyOfPropertyChange(() => this.AutoIncrementQueueFilenames);
++            }
++        }
++
+         public string AutonameFormat
+         {
+             get => this.autonameFormat;
+@@ -1605,6 +1617,7 @@ namespace HandBrakeWPF.ViewModels
+ 
+             // Enable auto naming feature.)
+             this.AutomaticallyNameFiles = this.userSettingService.GetUserSetting<bool>(UserSettingConstants.AutoNaming);
++            this.AutoIncrementQueueFilenames = this.userSettingService.GetUserSetting<bool>(UserSettingConstants.AutoIncrementQueueFilenames);
+ 
+             // Store the auto name path
+             this.AutoNameDefaultPath = this.userSettingService.GetUserSetting<string>(UserSettingConstants.AutoNamePath) ?? string.Empty;
+@@ -1883,6 +1896,7 @@ namespace HandBrakeWPF.ViewModels
+ 
+             /* Output Files */
+             this.userSettingService.SetUserSetting(UserSettingConstants.AutoNaming, this.AutomaticallyNameFiles);
++            this.userSettingService.SetUserSetting(UserSettingConstants.AutoIncrementQueueFilenames, this.AutoIncrementQueueFilenames);
+             this.userSettingService.SetUserSetting(UserSettingConstants.AutoNameFormat, this.AutonameFormat);
+             this.userSettingService.SetUserSetting(UserSettingConstants.AutoNamePath, this.AutoNameDefaultPath);
+             this.userSettingService.SetUserSetting(UserSettingConstants.UseM4v, (int)this.SelectedMp4Extension);
+diff --git a/win/CS/HandBrakeWPF/Views/Options/OptionsOutput.xaml b/win/CS/HandBrakeWPF/Views/Options/OptionsOutput.xaml
+index 59cb381..cc46f0d 100644
+--- a/win/CS/HandBrakeWPF/Views/Options/OptionsOutput.xaml
++++ b/win/CS/HandBrakeWPF/Views/Options/OptionsOutput.xaml
+@@ -54,6 +54,7 @@
+ 
+             <StackPanel Orientation="Vertical" Margin="20,0,0,0">
+                 <CheckBox Content="{x:Static Properties:Resources.Options_AutoNameOutput}" IsChecked="{Binding AutomaticallyNameFiles}" />
++                <CheckBox Content="{x:Static Properties:Resources.Options_AutoIncrementQueueFilenames}" IsChecked="{Binding AutoIncrementQueueFilenames}" />
+ 
+                 <Grid Margin="0,5,0,0">
+                     <Grid.RowDefinitions>
